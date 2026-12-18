@@ -29,11 +29,13 @@
 //
 // V2 notes:
 //   - This is the `./tui` entry of the package. Import it from cli.json plugins.
-//   - V2 2.2 has no API to write the composer text (the V1
-//     `client.tui.appendPrompt` producer was removed; `tui.prompt.append` has a
-//     consumer but no producer). /stt-submit sends the transcript directly;
-//     /stt-record opens an editable review dialog (`context.ui.dialog.prompt`)
-//     prefilled with the text: the user reviews/edits and Enter sends it.
+//   - The plugin context exposes no public prompt-append API, but the focused
+//     OpenTUI renderable (`context.renderer.currentFocusedRenderable`) can be
+//     duck-typed: in base keymap mode its `insertText` writes into the composer.
+//     /stt-record inserts the normalized transcript there for review/edit/send;
+//     /stt-submit still sends the transcript directly. If the composer is not
+//     reachable (dialog open, other input mode), /stt-record falls back to the
+//     old editable review dialog so nothing is ever lost.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -154,6 +156,24 @@ function createEvent(context) {
   };
 }
 
+// Inserts text into the prompt composer by duck-typing OpenTUI's focused
+// renderable: there is no public prompt-append API, but in base keymap mode the
+// focused textarea's `insertText` writes into the prompt box. Returns false
+// when the composer is not reachable (dialog open, other input mode, older TUI)
+// so the caller can fall back.
+function insertIntoComposer(context, text) {
+  try {
+    if (context.keymap?.mode?.current?.() !== "base") return false;
+    const focused = context.renderer?.currentFocusedRenderable;
+    if (!focused || typeof focused.insertText !== "function") return false;
+    if (focused.isDestroyed === true || focused.focused === false) return false;
+    focused.insertText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // The V1-era api surface the command modules are written against, adapted to
 // the V2 plugin context. Exported for tests.
 export function createApi(context, kv) {
@@ -193,12 +213,12 @@ export function createApi(context, kv) {
       return active?.title || "";
     },
     session: {
-      // V2 2.2 has no API to write the composer text (the V1
-      // `client.tui.appendPrompt` producer was removed; the `tui.prompt.append`
-      // event it used has a consumer but no producer). Voice input therefore
-      // either sends directly (/stt-submit) or opens an editable review dialog
-      // prefilled with the transcript (/stt-record): the user reviews/edits
-      // and Enter sends it to the session.
+      // V2 has no public API to write the composer text, but the focused
+      // OpenTUI renderable can be duck-typed: `insertText` on it writes into
+      // the prompt box when the keymap is in base mode. /stt-record inserts
+      // the normalized transcript there (the user reviews/edits and Enter
+      // sends); /stt-submit sends directly. The old review dialog remains as a
+      // fallback for when the composer is not reachable.
       async deliverTranscription(text, submit = false) {
         const route = context.ui.router.current();
         if (route.type !== "session") {
@@ -213,16 +233,27 @@ export function createApi(context, kv) {
           context.ui.toast.show({ message: "No speech detected", variant: "warning" });
           return;
         }
-        let finalText = draft;
-        if (!submit) {
-          const edited = await context.ui.dialog.prompt({
-            title: "Voice prompt",
-            description: "Review and edit, then Enter to send (Esc to cancel)",
-            value: draft,
-          });
-          if (edited === undefined) return;
-          finalText = edited.trim();
+        if (submit) {
+          await context.client.session.prompt({ sessionID: route.sessionID, text: draft });
+          context.ui.toast.show({ message: "Voice prompt sent", variant: "success" });
+          return;
         }
+        if (insertIntoComposer(context, draft)) {
+          context.ui.toast.show({
+            message: "Transcript inserted - edit it, then press Enter to send",
+            variant: "success",
+          });
+          return;
+        }
+        // Composer unreachable (dialog open, non-base mode, or an older TUI):
+        // fall back to the editable review dialog.
+        const edited = await context.ui.dialog.prompt({
+          title: "Voice prompt",
+          description: "Review and edit, then Enter to send (Esc to cancel)",
+          value: draft,
+        });
+        if (edited === undefined) return;
+        const finalText = edited.trim();
         if (!finalText) {
           context.ui.toast.show({ message: "Empty prompt, nothing sent", variant: "warning" });
           return;
